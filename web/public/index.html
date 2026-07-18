@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LogGuardian AI - Dashboard de Seguridad</title>
+  <!-- Google Fonts: Rajdhani para títulos y Share Tech Mono para consola -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <!-- FontAwesome Icons -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- Custom Styles -->
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <!-- Líneas estéticas de fondo para vibra ciberseguridad -->
+  <div class="grid-lines"></div>
+
+  <!-- Contenedor Principal del SOC -->
+  <div class="soc-container">
+    
+    <!-- Encabezado Principal -->
+    <header class="soc-header">
+      <div class="logo-area">
+        <i class="fa-solid fa-shield-halved security-shield-glow"></i>
+        <div>
+          <h1>LOGGUARDIAN AI</h1>
+          <p class="subtitle">SISTEMA Edge-to-Cloud DE MONITOREO DE ANOMALÍAS</p>
+        </div>
+      </div>
+
+      <!-- Estado de Conexión de la Cola SQS -->
+      <div class="connection-status-panel">
+        <div id="status-indicator" class="status-indicator offline"></div>
+        <div class="connection-details">
+          <span id="status-text">ESPERANDO CONEXIÓN...</span>
+          <span id="sqs-url-text" class="sub-detail">Verificando cola SQS</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Panel de Métricas Clave (Glow Cards) -->
+    <section class="metrics-grid">
+      <div class="metric-card" id="card-total">
+        <div class="metric-icon"><i class="fa-solid fa-bell"></i></div>
+        <div class="metric-data">
+          <h3>ANOMALÍAS TOTALES</h3>
+          <span class="metric-value" id="val-total">0</span>
+        </div>
+      </div>
+      
+      <div class="metric-card alert-critical" id="card-critical">
+        <div class="metric-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+        <div class="metric-data">
+          <h3>FALLAS DETECTADAS</h3>
+          <span class="metric-value text-red" id="val-failures">0</span>
+        </div>
+      </div>
+
+      <div class="metric-card alert-warning" id="card-anomalous">
+        <div class="metric-icon"><i class="fa-solid fa-user-shield"></i></div>
+        <div class="metric-data">
+          <h3>EVENTOS ANÓMALOS</h3>
+          <span class="metric-value text-orange" id="val-anomalies">0</span>
+        </div>
+      </div>
+
+      <div class="metric-card" id="card-avg-score">
+        <div class="metric-icon"><i class="fa-solid fa-chart-line"></i></div>
+        <div class="metric-data">
+          <h3>LATENCIA PROMEDIO</h3>
+          <span class="metric-value" id="val-latency">--</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Contenido Principal: Gráficos y Panel de Alertas -->
+    <main class="dashboard-main">
+      
+      <!-- Panel Izquierdo: Gráficos y Consola -->
+      <div class="panel-left">
+        <!-- Gráfico en tiempo real de anomalías -->
+        <div class="soc-card chart-container-card">
+          <div class="card-header">
+            <h2><i class="fa-solid fa-chart-area"></i> ANÁLISIS DE TENDENCIAS EN TIEMPO REAL</h2>
+            <div class="card-header-actions">
+              <span class="badge">VIVO</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <canvas id="anomalyChart"></canvas>
+          </div>
+        </div>
+
+        <!-- Consola de logs en tiempo real -->
+        <div class="soc-card console-card">
+          <div class="card-header">
+            <h2><i class="fa-solid fa-terminal"></i> CONSOLA DE AUDITORÍA LOGGUARDIAN</h2>
+            <button id="clear-console-btn" class="btn-icon" title="Limpiar consola"><i class="fa-solid fa-trash-can"></i></button>
+          </div>
+          <div class="card-body console-body" id="console-stream">
+            <div class="console-line system-msg">[SISTEMA] Inicializando visor de consola...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel Derecho: Lista de Alertas Críticas Recibidas -->
+      <div class="panel-right">
+        <div class="soc-card alerts-container-card">
+          <div class="card-header">
+            <h2><i class="fa-solid fa-fire-flame-curved"></i> ALERTAS DE SEGURIDAD DETECTADAS</h2>
+            <span class="alert-count-badge" id="alerts-count">0 Alertas</span>
+          </div>
+          
+          <div class="card-body alerts-body" id="alerts-list">
+            <!-- Mensaje de no hay alertas -->
+            <div class="no-alerts-placeholder" id="no-alerts-msg">
+              <i class="fa-solid fa-circle-check text-green animate-pulse"></i>
+              <p>NO SE HAN REGISTRADO AMENAZAS EN ESTA SESIÓN</p>
+              <span>El detector en el borde está monitoreando pasivamente...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+  </div>
+
+  <!-- MODAL DE INSPECCIÓN DETALLADA DE LA ALERTA -->
+  <div class="modal-overlay" id="alert-modal">
+    <div class="modal-container">
+      <div class="modal-header">
+        <h2 id="modal-title"><i class="fa-solid fa-magnifying-glass-chart"></i> DETALLE DEL INCIDENTE</h2>
+        <button id="close-modal-btn" class="modal-close"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="modal-body">
+        
+        <div class="modal-summary-panel">
+          <div class="summary-item">
+            <span class="label">Clasificación Final:</span>
+            <span id="modal-class-badge" class="badge-status">NORMAL</span>
+          </div>
+          <div class="summary-item">
+            <span class="label">Puntuación Anormal (IForest Score):</span>
+            <div class="score-indicator-container">
+              <span id="modal-score-val" class="score-value">0.0</span>
+              <div class="progress-bar-bg">
+                <div id="modal-score-bar" class="progress-bar-fill" style="width: 0%"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-details">
+          <div class="detail-box">
+            <span class="label"><i class="fa-solid fa-server"></i> Nodo de Borde:</span>
+            <span id="modal-edge-node" class="value">RaspberryPi-Edge-01</span>
+          </div>
+          <div class="detail-box">
+            <span class="label"><i class="fa-regular fa-clock"></i> Hora de Detección:</span>
+            <span id="modal-time" class="value">2026-07-18 12:00:00</span>
+          </div>
+          <div class="detail-box">
+            <span class="label"><i class="fa-solid fa-bolt-lightning"></i> Regla Semántica:</span>
+            <span id="modal-rule" class="value">Normal</span>
+          </div>
+          <div class="detail-box">
+            <span class="label"><i class="fa-solid fa-hourglass-half"></i> Delta de Tiempo (Seg):</span>
+            <span id="modal-delta" class="value">N/A</span>
+          </div>
+        </div>
+
+        <!-- Log Crudo -->
+        <div class="raw-log-container">
+          <div class="container-title"><i class="fa-solid fa-code"></i> REGISTRO (LOG CRUDO) TRANSMITIDO</div>
+          <pre id="modal-raw-log" class="raw-log-content"></pre>
+        </div>
+
+        <!-- Objeto JSON de la Alerta -->
+        <div class="json-payload-container">
+          <div class="container-title"><i class="fa-solid fa-braces"></i> PAYLOAD JSON COMPLETO (DETALLES IA)</div>
+          <pre id="modal-json-payload" class="json-content"></pre>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
