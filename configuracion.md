@@ -248,37 +248,32 @@ import re
 import numpy as np
 import pandas as pd
 import boto3
-import onnxruntime as ort  # Cambiado joblib por onnxruntime
+import onnxruntime as ort
 from collections import deque
 from botocore.exceptions import BotoCoreError, ClientError
 
-# --- CONFIGURACIÓN GENERAL ---
 DB_PATH = "/opt/anomaly_detector/cache_alertas.db"
 PORT = 5044
-BUFFER_MAX_SIZE = 10000 
-BACKPRESSURE_THRESHOLD = int(BUFFER_MAX_SIZE * 0.85) 
-AWS_SNS_ARN = "arn:aws:sns:us-east-1:123456789012:security-anomalous-logs" 
-
-# NUEVA RUTA DEL MODELO ONNX EN TU RASPBERRY PI
-RUTA_MODELO = "/opt/anomaly_detector/logguardian_isolation_forest.onnx"
+BUFFER_MAX_SIZE = 10000
+BACKPRESSURE_THRESHOLD = int(BUFFER_MAX_SIZE * 0.85)
+AWS_SNS_ARN = "arn:aws:sns:us-east-1:775352337221:security-anomalous-logs"
+RUTA_MODELO = "/opt/anomaly_detector/models/logguardian.onnx"
+UMBRAL = 0.325  # Umbral optimo calibrado en el entrenamiento de la nueva version
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
 log_buffer = asyncio.Queue(maxsize=BUFFER_MAX_SIZE)
 system_status = {"ONLINE": True}
-
-# Variables Globales de IA que se cargarán en main()
-SESSION_ONNX = None  # Reemplaza a MODELO_IA
+SESSION_ONNX = None
 HISTORIAL_LOGS = None
 
-# --- PARSER Y REGLAS AUXILIARES ---
 LOG_PATTERN = re.compile(
     r'^(?P<Month>\w{3})\s+'
     r'(?P<Day>\d{1,2})\s+'
     r'(?P<Time>\d{2}:\d{2}:\d{2})\s+'
     r'(?P<Host>\S+)\s+'
     r'(?P<Process>[^:\[]+?)'
-    r'(?:\\[(?P<PID>\d+)\\])?:\\s*'
+    r'(?:\[(?P<PID>\d+)\])?:\s*'
     r'(?P<MessageContent>.*)$'
 )
 
@@ -292,21 +287,17 @@ class HistorialTemporalLogs:
         self.anio_actual = anio_base
         self.ultimo_mes = None
         self.ultimo_timestamp = None
-        self.mensajes_recientes = deque()
         self.procesos_recientes = deque()
 
     def construir_timestamp(self, month, day, time_str):
         mes_num = MONTH_MAP.get(str(month))
         if mes_num is None:
             return pd.NaT
-
         if self.ultimo_mes is not None and mes_num < self.ultimo_mes:
             self.anio_actual += 1
-
         timestamp = pd.to_datetime(
             f'{self.anio_actual} {month} {day} {time_str}',
-            format='%Y %b %d %H:%M:%S',
-            errors='coerce'
+            format='%Y %b %d %H:%M:%S', errors='coerce'
         )
         if not pd.isna(timestamp):
             self.ultimo_mes = mes_num
@@ -319,34 +310,18 @@ class HistorialTemporalLogs:
             if not pd.isna(timestamp):
                 self.ultimo_timestamp = timestamp
             return delta_time, has_previous
-
         delta_time = (timestamp - self.ultimo_timestamp).total_seconds()
         if delta_time < 0:
             return np.nan, 0
-
         self.ultimo_timestamp = timestamp
         return float(delta_time), 1
-
-    def contar_mensaje_reciente(self, contenido, timestamp):
-        if pd.isna(timestamp):
-            return np.nan
-
-        limite = timestamp - pd.Timedelta(seconds=60)
-        while self.mensajes_recientes and self.mensajes_recientes[0][0] < limite:
-            self.mensajes_recientes.popleft()
-
-        conteo = sum(1 for ts, msg in self.mensajes_recientes if msg == contenido)
-        self.mensajes_recientes.append((timestamp, contenido))
-        return conteo
 
     def contar_proceso_reciente(self, proceso, timestamp):
         if pd.isna(timestamp):
             return np.nan
-
         limite = timestamp - pd.Timedelta(seconds=60)
         while self.procesos_recientes and self.procesos_recientes[0][0] < limite:
             self.procesos_recientes.popleft()
-
         conteo = sum(1 for ts, proc in self.procesos_recientes if proc == proceso)
         self.procesos_recientes.append((timestamp, proceso))
         return conteo
@@ -363,30 +338,13 @@ def parse_log_message(log_message):
     datos['Process'] = str(datos['Process']).strip()
     return datos
 
-def clasificar_log_por_reglas(mensaje):
-    texto = str(mensaje).lower().strip()
-    patrones_falla = ['alert exited abnormally', 'exited abnormally', 'kernel panic', 'segfault', 'fatal error', 'failure registering', 'filesystem error']
-    patrones_anomalos = ['authentication failure', 'check pass; user unknown', 'user unknown', 'invalid user', 'illegal user', 'failed password']
-    patrones_normales = ['session opened', 'session closed', 'startup succeeded', 'shutdown succeeded', 'restart.', 'creating device node', 'removing device node', 'registered new driver']
-
-    if any(patron in texto for patron in patrones_falla): return 'Falla'
-    if any(patron in texto for patron in patrones_anomalos): return 'Anómalo'
-    if any(patron in texto for patron in patrones_normales): return 'Normal'
-    return 'No clasificado'
-
-# --- PIPELINE DE PREDICCIÓN INTEGRADO (CON ONNX CORREGIDO) ---
 def procesar_e_inferir_single_log(log_line):
-    """
-    Función síncrona que ejecuta el procesamiento y la inferencia ONNX.
-    Corre dentro del executor para proteger el Event Loop de Asyncio.
-    """
     global SESSION_ONNX, HISTORIAL_LOGS
-    
-    # 1. Parsing y extracción temporal
+
     datos = parse_log_message(log_line)
     timestamp = HISTORIAL_LOGS.construir_timestamp(datos['Month'], datos['Day'], datos['Time'])
     delta_time, has_previous = HISTORIAL_LOGS.calcular_delta_y_actualizar(timestamp)
-    
+
     if pd.isna(timestamp):
         hour_decimal = np.nan
         day_of_week = np.nan
@@ -399,108 +357,58 @@ def procesar_e_inferir_single_log(log_line):
     day_sin = np.sin(2 * np.pi * day_of_week / 7) if not pd.isna(day_of_week) else np.nan
     day_cos = np.cos(2 * np.pi * day_of_week / 7) if not pd.isna(day_of_week) else np.nan
 
-    # 2. Ingeniería de Características Faltantes
-    contenido = str(datos['MessageContent'])
-    msg_length = len(contenido)
-    
-    digit_count = sum(c.isdigit() for c in contenido)
-    digit_ratio_calc = (digit_count / msg_length if msg_length > 0 else 0.0)
-    
-    uppercase_count = sum(c.isupper() for c in contenido)
-    uppercase_ratio_calc = (uppercase_count / msg_length if msg_length > 0 else 0.0)
-    
-    msg_has_ip_calc = (1 if re.search(r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', contenido) else 0)
-    
-    msg_freq_60s_calc = HISTORIAL_LOGS.contar_mensaje_reciente(contenido, timestamp)
     process_freq_60s_calc = HISTORIAL_LOGS.contar_proceso_reciente(datos['Process'], timestamp)
 
-    # Rellenar NaNs con 0.0 para estabilidad del tensor
-    delta_time_clean = 0.0 if np.isnan(delta_time) else float(delta_time)
-    time_sin_clean = 0.0 if np.isnan(time_sin) else float(time_sin)
-    time_cos_clean = 0.0 if np.isnan(time_cos) else float(time_cos)
-    day_sin_clean = 0.0 if np.isnan(day_sin) else float(day_sin)
-    day_cos_clean = 0.0 if np.isnan(day_cos) else float(day_cos)
-    msg_freq_clean = 0.0 if np.isnan(msg_freq_60s_calc) else float(msg_freq_60s_calc)
-    proc_freq_clean = 0.0 if np.isnan(process_freq_60s_calc) else float(process_freq_60s_calc)
+    # --- NUEVAS CARACTERISTICAS DE TEXTO (11 features en total) ---
+    contenido = str(datos['MessageContent'])
+    msg_len = len(contenido)
+    digits = sum(1 for c in contenido if c.isdigit())
+    digit_rat = digits / msg_len if msg_len > 0 else 0.0
+    uppers = sum(1 for c in contenido if c.isupper())
+    upper_rat = uppers / msg_len if msg_len > 0 else 0.0
+    has_ip = 1 if re.search(r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', contenido) else 0
 
-    # 3. Preparación de Inputs para ONNX Runtime (Ajustado a las 3085 dimensiones del modelo)
-    features_lista = [
-        delta_time_clean,
-        float(has_previous),
-        time_sin_clean,
-        time_cos_clean,
-        day_sin_clean,
-        day_cos_clean,
-        float(msg_length),
-        float(digit_ratio_calc),
-        msg_freq_clean,
-        float(msg_has_ip_calc),
-        float(uppercase_ratio_calc),
-        proc_freq_clean
-    ]
-    
-    # 1. Crear un vector base de ceros con la dimensión exacta esperada por el modelo (3085)
-    total_features_esperadas = 3085
-    features_completas = np.zeros(total_features_esperadas, dtype=np.float32)
-    
-    # 2. Copiar nuestras 12 características numéricas al inicio del vector
-    # (Asumiendo el orden estándar del ColumnTransformer en el pipeline original)
-    features_completas[:len(features_lista)] = features_lista
-    
-    # 3. Expandir a matriz bidimensional (1, 3085) requerida por ONNX
-    input_tensor = np.array([features_completas], dtype=np.float32)
-    inputs_onnx = {'input': input_tensor}
+    def _f(v):
+        return 0.0 if np.isnan(v) else float(v)
 
-    # 4. Inferencia con ONNX Runtime
-    outputs = SESSION_ONNX.run(None, inputs_onnx)
-    pred_iforest = outputs[0][0]
-    
-    # Manejo dinámico del formato del clasificador (Isolation Forest: -1 es anomalía, Random Forest: 1 es anomalía)
-    if isinstance(pred_iforest, str):
-        if_class = pred_iforest
-    else:
-        if_class = 'Anómalo' if pred_iforest in [-1, 1] else 'Normal'
+    # El vector incluye 11 caracteristicas para coincidir con la entrada del nuevo ONNX
+    features = np.array([
+        _f(delta_time), float(has_previous),
+        _f(time_sin), _f(time_cos),
+        _f(day_sin), _f(day_cos),
+        _f(process_freq_60s_calc),
+        float(msg_len), float(digit_rat),
+        float(upper_rat), float(has_ip)
+    ], dtype=np.float32).reshape(1, 11)
 
-    # Extracción segura de la probabilidad o métrica de decisión
-    anomaly_score = 0.0
-    if len(outputs) > 1:
-        try:
-            if isinstance(outputs[1][0], dict):
-                anomaly_score = outputs[1][0].get('Anómalo', outputs[1][0].get(1, 0.0))
-            else:
-                anomaly_score = float(outputs[1][0])
-        except Exception:
-            pass
+    outputs = SESSION_ONNX.run(None, {'input': features})
+    prob_anomalia = float(outputs[1][0, 1])
 
-    # 5. Evaluación de reglas semánticas
-    rule_class = clasificar_log_por_reglas(contenido)
-    
-    # 6. Lógica de decisión combinada (Prioridades)
-    if rule_class == 'Falla':
-        clasificacion_final = 'Falla'
-    elif rule_class == 'Anómalo' or if_class == 'Anómalo':
-        clasificacion_final = 'Anómalo'
-    else:
-        clasificacion_final = 'Normal'
+    rf_class = 'Anómalo' if prob_anomalia >= UMBRAL else 'Normal'
 
-    # 7. Si es un evento de interés, estructuramos la alerta
-    if clasificacion_final in ['Anómalo', 'Falla']:
-        return {
-            "alerta": f"Log catalogado como [{clasificacion_final}] por LogGuardian AI",
-            "log_crudo": log_line,
-            "timestamp_deteccion": time.time(),
-            "nodo_borde": "RaspberryPi-Edge-01",
-            "detalles_ia": {
-                "if_class": if_class,
-                "rule_class": rule_class,
-                "anomaly_score": float(anomaly_score),
-                "delta_time": float(delta_time) if not np.isnan(delta_time) else None,
-                "has_previous_event": int(has_previous)
-            }
+    # La IA toma la decision final directamente
+    final_class = rf_class
+
+    return {
+        "final_class": final_class,
+        "rf_class": rf_class,
+        "prob_anomalia": round(prob_anomalia, 4),
+        "log_crudo": log_line,
+        "timestamp_deteccion": time.time(),
+        "nodo_borde": "RaspberryPi-Edge-01",
+        "detalles_ia": {
+            "rf_class": rf_class,
+            "prob_anomalia": round(prob_anomalia, 4),
+            "delta_time": _f(delta_time),
+            "has_previous_event": int(has_previous),
+            "process_freq_60s": _f(process_freq_60s_calc),
+            "msg_length": msg_len,
+            "digit_ratio": round(digit_rat, 4),
+            "uppercase_ratio": round(upper_rat, 4),
+            "msg_has_ip": int(has_ip)
         }
-    return None
+    }
 
-# --- BASES DE DATOS Y RED ---
 def init_local_db():
     logging.info("Inicializando Base de Datos local SQLite...")
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -529,57 +437,66 @@ def guardar_alerta_local(payload):
         conn.close()
         logging.warning("Alerta resguardada localmente en SQLite por estado OFFLINE.")
     except Exception as e:
-        logging.error(f"Error crítico al guardar en SQLite: {e}")
+        logging.error(f"Error critico al guardar en SQLite: {e}")
 
 async def handle_client(reader, writer):
     try:
         while True:
             data = await reader.readline()
-            if not data: break
+            if not data:
+                break
             line = data.decode('utf-8').strip()
-            if not line: continue
-
+            if not line:
+                continue
             if log_buffer.qsize() >= BACKPRESSURE_THRESHOLD:
                 logging.warning(f"Buffer al {log_buffer.qsize()}/{BUFFER_MAX_SIZE}. Aplicando Backpressure...")
                 while log_buffer.qsize() > int(BUFFER_MAX_SIZE * 0.5):
                     await asyncio.sleep(0.5)
-
             try:
                 log_buffer.put_nowait(line)
             except asyncio.QueueFull:
-                logging.error("Buffer RAM saturado por completo. Pérdida de eventos inminente.")
+                logging.error("Buffer RAM saturado por completo. Perdida de eventos inminente.")
     except Exception as e:
-        logging.error(f"Error en la sesión de lectura TCP: {e}")
+        logging.error(f"Error en la sesion de lectura TCP: {e}")
     finally:
         writer.close()
         await writer.wait_closed()
 
 async def start_tcp_server():
     server = await asyncio.start_server(handle_client, '0.0.0.0', PORT)
-    logging.info(f"Servidor TCP a la Lambda/Edge a la escucha en el puerto {PORT}...")
+    logging.info(f"Servidor TCP escuchando en puerto {PORT}...")
     async with server:
         await server.serve_forever()
 
-# --- INFERENCE WORKER ---
 async def inference_worker():
     logging.info("Iniciando Hilo de Inferencia de LogGuardian AI (ONNX Runtime)...")
     loop = asyncio.get_running_loop()
     while True:
         log_line = await log_buffer.get()
-        
-        # Ejecutamos en el executor para no colgar el Loop de Asyncio con la CPU de la Raspberry Pi
-        alerta = await loop.run_in_executor(None, procesar_e_inferir_single_log, log_line)
-        
-        if alerta:
-            logging.info(f"¡Anomalía crítica de Seguridad detectada! Tipo: {alerta['detalles_ia']['if_class']}")
-            if system_status["ONLINE"]:
-                asyncio.create_task(despachar_alerta(alerta))
-            else:
-                guardar_alerta_local(alerta)
+        resultado = await loop.run_in_executor(None, procesar_e_inferir_single_log, log_line)
+        if resultado:
+            clase = resultado['final_class']
+            prob = resultado['prob_anomalia']
+            if clase == 'Anómalo':
+                logging.warning(f"[ALERTA] Anomalia detectada | prob={prob:.4f} | log: {log_line.strip()}")
                 
+                # Creamos el payload de alerta que espera AWS/SQLite
+                alerta = {
+                    "alerta": f"Log catalogado como [Anómalo] por LogGuardian AI",
+                    "log_crudo": resultado['log_crudo'],
+                    "timestamp_deteccion": resultado['timestamp_deteccion'],
+                    "nodo_borde": resultado['nodo_borde'],
+                    "detalles_ia": resultado['detalles_ia']
+                }
+                
+                if system_status["ONLINE"]:
+                    asyncio.create_task(despachar_alerta(alerta))
+                else:
+                    guardar_alerta_local(alerta)
+            else:
+                logging.info(f"[NORMAL] Log procesado | prob={prob:.4f} | log: {log_line.strip()}")
         log_buffer.task_done()
 
-# --- TRABAJADORES BACKGROUND ---
 async def despachar_alerta(alerta_payload):
     loop = asyncio.get_running_loop()
     try:
@@ -588,12 +505,12 @@ async def despachar_alerta(alerta_payload):
             sns_client.publish(
                 TopicArn=AWS_SNS_ARN,
                 Message=json.dumps(alerta_payload),
-                Subject="ALERTA: Log Guardian AI detectó comportamiento anómalo"
+                Subject="ALERTA: LogGuardian AI detecto comportamiento anomalo"
             )
         await loop.run_in_executor(None, _publish)
         return True
     except (BotoCoreError, ClientError) as e:
-        logging.error(f"Fallo en la publicación a AWS SNS: {e}")
+        logging.error(f"Fallo en publicacion a AWS SNS: {e}")
         system_status["ONLINE"] = False
         guardar_alerta_local(alerta_payload)
         return False
@@ -602,7 +519,6 @@ async def background_forwarder_worker():
     logging.info("Iniciando Background Forwarder Worker (Store-and-Forward)...")
     loop = asyncio.get_running_loop()
     T_base, T_max, attempt = 5, 300, 0
-
     while True:
         if not system_status["ONLINE"]:
             try:
@@ -610,7 +526,7 @@ async def background_forwarder_worker():
                     sns = boto3.client('sns')
                     sns.list_subscriptions_by_topic(TopicArn=AWS_SNS_ARN)
                 await loop.run_in_executor(None, _check_conn)
-                logging.info("Conectividad con AWS restablecida. Vaciando caché SQLite...")
+                logging.info("Conectividad con AWS restablecida. Vaciando cache SQLite...")
                 system_status["ONLINE"] = True
                 attempt = 0
             except Exception:
@@ -618,7 +534,6 @@ async def background_forwarder_worker():
                 wait_time = min(T_max, T_base * (2 ** attempt)) + random.uniform(0, 2)
                 await asyncio.sleep(wait_time)
                 continue
-
         if system_status["ONLINE"]:
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
@@ -633,7 +548,6 @@ async def background_forwarder_worker():
                         cursor.execute("DELETE FROM alertas_cache WHERE id = ?", (row_id,))
                 conn.commit()
             conn.close()
-            
         await asyncio.sleep(5)
 
 async def despachar_alerta_en_vaciado(alerta_payload):
@@ -643,7 +557,7 @@ async def despachar_alerta_en_vaciado(alerta_payload):
             boto3.client('sns').publish(
                 TopicArn=AWS_SNS_ARN,
                 Message=json.dumps(alerta_payload),
-                Subject="ALERTA COMPENSADA: Recuperación de Logs Fuera de Línea"
+                Subject="ALERTA COMPENSADA: Recuperacion de Logs Fuera de Linea"
             )
         await loop.run_in_executor(None, _publish)
         return True
@@ -651,24 +565,18 @@ async def despachar_alerta_en_vaciado(alerta_payload):
         system_status["ONLINE"] = False
         return False
 
-# --- ENTRADA PRINCIPAL ---
 async def main():
     global SESSION_ONNX, HISTORIAL_LOGS
-    
     init_local_db()
     HISTORIAL_LOGS = HistorialTemporalLogs()
-    
     logging.info(f"Cargando modelo ONNX desde: {RUTA_MODELO}...")
     if not os.path.exists(RUTA_MODELO):
-        logging.critical(f"No se encontró el archivo ONNX en {RUTA_MODELO}. El script se detendrá.")
+        logging.critical(f"No se encontro el archivo ONNX en {RUTA_MODELO}. El script se detendra.")
         return
-        
-    # Inicializar sesión de ONNX Runtime optimizada para CPU de Raspberry Pi
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2  # Limitar hilos para evitar saturar cores de la Pi
+    opts.intra_op_num_threads = 2
     SESSION_ONNX = ort.InferenceSession(RUTA_MODELO, opts)
-    logging.info("Modelo ONNX cargado exitosamente en RAM mediante ONNX Runtime.")
-
+    logging.info("Modelo ONNX (Random Forest) cargado exitosamente.")
     await asyncio.gather(
         start_tcp_server(),
         inference_worker(),
@@ -680,6 +588,7 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logging.info("Pipeline LogGuardian apagado de forma ordenada.")
+
 ```
 
 Una vez creado el archivo, asigne al usuario `anomaly_agent` la propiedad del script:

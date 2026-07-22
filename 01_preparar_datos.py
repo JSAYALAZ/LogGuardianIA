@@ -123,15 +123,32 @@ df['digit_ratio'] = (
 )
 
 df['msg_freq_60s'] = np.nan
+df['process_freq_60s'] = np.nan
 mask_valid_ts = df['Timestamp'].notna()
+
 if mask_valid_ts.any():
-    df_valid = df[mask_valid_ts].set_index('Timestamp')
-    msg_freq = (
-        df_valid.groupby('MessageContent')['MessageContent']
-        .rolling('60s').count()
-        .reset_index(level=0, drop=True)
-    )
-    df.loc[mask_valid_ts, 'msg_freq_60s'] = msg_freq.values
+    # Creamos copia de trabajo con un indice temporal secuencial unico
+    df_valid = df[mask_valid_ts].copy()
+    df_valid['temp_index'] = np.arange(len(df_valid))
+    df_valid_ts = df_valid.set_index('Timestamp')
+    
+    # 1. msg_freq_60s correctamente alineado
+    df_valid_ts['MessageContent'] = df_valid_ts['MessageContent'].fillna('')
+    df_sorted_msg = df_valid_ts.sort_values(by=['MessageContent', 'Timestamp'], kind='stable')
+    msg_freq = df_valid_ts.groupby('MessageContent')['MessageContent'].rolling('60s').count()
+    df_sorted_msg['msg_freq_60s_val'] = msg_freq.values
+    df_valid['msg_freq_60s'] = df_sorted_msg.sort_values(by='temp_index')['msg_freq_60s_val'].values
+    
+    # 2. process_freq_60s correctamente alineado
+    df_valid_ts['Process'] = df_valid_ts['Process'].fillna('desconocido')
+    df_sorted_proc = df_valid_ts.sort_values(by=['Process', 'Timestamp'], kind='stable')
+    proc_freq = df_valid_ts.groupby('Process')['Process'].rolling('60s').count()
+    df_sorted_proc['process_freq_60s_val'] = proc_freq.values
+    df_valid['process_freq_60s'] = df_sorted_proc.sort_values(by='temp_index')['process_freq_60s_val'].values
+    
+    # Escribir de vuelta en el DataFrame original
+    df.loc[mask_valid_ts, 'msg_freq_60s'] = df_valid['msg_freq_60s'].values
+    df.loc[mask_valid_ts, 'process_freq_60s'] = df_valid['process_freq_60s'].values
 
 df['msg_has_ip'] = (
     df['MessageContent'].fillna('')
@@ -142,16 +159,6 @@ df['uppercase_ratio'] = (
     df['MessageContent'].fillna('')
     .str.findall(r'[A-Z]').str.len() / df['msg_length'].replace(0, 1)
 )
-
-df['process_freq_60s'] = np.nan
-if mask_valid_ts.any():
-    df_valid = df[mask_valid_ts].set_index('Timestamp')
-    process_freq = (
-        df_valid.groupby('Process')['Process']
-        .rolling('60s').count()
-        .reset_index(level=0, drop=True)
-    )
-    df.loc[mask_valid_ts, 'process_freq_60s'] = process_freq.values
 
 # ============================================================
 # CLASIFICACION POR REGLAS HEURISTICAS (ground truth debil)
