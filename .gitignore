@@ -1,2 +1,6 @@
 web/node_modules
 web/.env
+
+01_preparar_datos.py
+02_entrenar_modelo.py
+03_predecir.py
