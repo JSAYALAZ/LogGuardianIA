@@ -4,6 +4,8 @@ Esta guía técnica proporciona los pasos y especificaciones de arquitectura nec
 
 ---
 
+## 0. Enlance de video
+Youtube: https://youtu.be/tQ5H5QE-hNY
 ## 📋 1. Arquitectura General y Flujo de Datos
 
 ### 1.1. Flujo de Datos General
